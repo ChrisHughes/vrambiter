@@ -2,7 +2,13 @@
 
 usage: llama_router.py GPU_JSON PORT CONFIG_JSON
 
-CONFIG_JSON: {"models": {"<id>": <bytes>}, "load_delay": 0.2, "fail": ["<id>"]}
+CONFIG_JSON: {"models": {"<id>": <bytes>}, "load_delay": 0.2, "fail": ["<id>"],
+              "api_key": "<key>"}
+
+With ``api_key``, every endpoint but ``/health`` wants ``Authorization: Bearer <key>`` (401
+otherwise). ``POST /v1/chat/completions`` autoloads the model it names, as a router without
+``--no-models-autoload`` does, and answers once it is loaded. ``POST /test/busy {"model", "busy"}``
+sets what ``GET /slots?model=`` reports as ``is_processing``.
 
 Each loaded model runs in its own child process (as the real router does), which allocates its
 bytes on the shared FakeGpu under its own pid. ``POST /models/load`` returns immediately and the
@@ -37,6 +43,8 @@ class Router:
         self.sizes: dict[str, int] = config["models"]
         self.load_delay = float(config.get("load_delay", 0.1))
         self.fail = set(config.get("fail", []))
+        self.api_key = config.get("api_key")
+        self.busy: set[str] = set()
         self.lock = threading.Lock()
         self.children: dict[str, subprocess.Popen] = {}
         self.status: dict[str, dict] = {m: {"value": "unloaded"} for m in self.sizes}
@@ -112,12 +120,28 @@ def main() -> None:
             self.end_headers()
             self.wfile.write(data)
 
+        def _authorized(self) -> bool:
+            if router.api_key is None or self.path == "/health":
+                return True
+            if self.headers.get("Authorization") == f"Bearer {router.api_key}":
+                return True
+            self._json(401, {"error": {"code": 401, "message": "Invalid API Key"}})
+            return False
+
         def do_GET(self) -> None:
             router.requests.append(("GET", self.path))
+            if not self._authorized():
+                return
             url = urllib.parse.urlparse(self.path)
             query = urllib.parse.parse_qs(url.query)
             if url.path == "/health":
                 self._json(200, {"status": "ok"})
+            elif url.path == "/slots" and "model" in query:
+                model = query["model"][0]
+                if router.status.get(model, {}).get("value") != "loaded":
+                    self._json(400, {"error": {"code": 400, "message": "model is not loaded"}})
+                    return
+                self._json(200, [{"id": 0, "is_processing": model in router.busy}])
             elif url.path == "/props" and "model" in query:
                 # Proxied to the model's child, as the real router does. Like the real one, a
                 # child that died while listed as loaded gives 500 "proxy error" (plain text).
@@ -150,6 +174,8 @@ def main() -> None:
             body = json.loads(self.rfile.read(length) or b"{}")
             model = body.get("model")
             router.requests.append(("POST", f"{self.path} {model}"))
+            if not self._authorized():
+                return
             if model not in router.sizes:
                 self._json(
                     400,
@@ -168,6 +194,23 @@ def main() -> None:
             elif self.path == "/models/unload":
                 router.unload(model)
                 self._json(200, {"success": True})
+            elif self.path == "/test/busy":
+                (router.busy.add if body.get("busy") else router.busy.discard)(model)
+                self._json(200, {"success": True})
+            elif self.path == "/v1/chat/completions":
+                router.load(model)  # autoload: the router does not ask anyone first
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    with router.lock:
+                        status = dict(router.status[model])
+                    if status["value"] == "loaded":
+                        self._json(200, {"choices": [{"message": {"content": "hi"}}]})
+                        return
+                    if status["value"] == "unloaded":
+                        self._json(500, {"error": {"code": 500, "message": "failed to load"}})
+                        return
+                    time.sleep(0.02)
+                self._json(500, {"error": {"code": 500, "message": "load timed out"}})
             else:
                 self._json(404, {"error": {"code": 404, "message": "not found"}})
 

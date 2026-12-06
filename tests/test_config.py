@@ -360,3 +360,23 @@ def test_fragment_dirs_follow_xdg(monkeypatch):
 def test_vrambiter_config_dir_replaces_the_search(monkeypatch):
     monkeypatch.setenv("VRAMBITER_CONFIG_DIR", f"/a{os.pathsep}/b")
     assert [str(d) for d in fragment_dirs()] == ["/a", "/b"]
+
+
+def test_api_key_file(tmp_path):
+    from vrambiter.daemon import _read_api_key
+
+    router = {
+        "name": "qwen4",
+        "adapter": "llama-router",
+        "url": "http://127.0.0.1:8001",
+        "api_key_file": str(tmp_path / "key"),
+        "model": [{"name": "qwen4", "vram_peak": "76GiB"}],
+    }
+    (sat,) = parse_config({"satellite": [router]}).satellites
+    with pytest.raises(ConfigError, match="cannot read api_key_file"):
+        _read_api_key(sat)
+    (tmp_path / "key").write_text("# llama-server --api-key-file format\n\nabc123\nother\n")
+    assert _read_api_key(sat) == "abc123"
+    black_box = {"name": "x", "command": ["x"], "api_key_file": "k", "model": router["model"]}
+    with pytest.raises(ConfigError, match="only meaningful with an adapter"):
+        parse_config({"satellite": [black_box]})

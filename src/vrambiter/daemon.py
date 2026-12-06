@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 import faulthandler
 import logging
+import os
 import signal
 from collections.abc import Callable
 
@@ -17,7 +18,7 @@ from .adapters.llama_router import LlamaRouterClient, LlamaRouterDriver
 from .arbiter import Arbiter
 from .client import default_socket_path
 from .clock import Clock
-from .config import Config, RestartPolicy, SatelliteConfig, SatelliteKind
+from .config import Config, ConfigError, RestartPolicy, SatelliteConfig, SatelliteKind
 from .gpu import GpuBackend, default_gpu_backend
 from .host import HostBackend, default_host_backend
 from .managed import BlackBoxDriver, ManagedProcess
@@ -28,6 +29,22 @@ from .state import Registry
 __all__ = ["Daemon", "SimulatedGpu", "run_daemon"]
 
 log = logging.getLogger("vrambiter.daemon")
+
+
+def _read_api_key(sat: SatelliteConfig) -> str | None:
+    """The key in ``api_key_file``: its first line that is neither blank nor a ``#`` comment."""
+    if sat.api_key_file is None:
+        return None
+    path = os.path.expanduser(sat.api_key_file)
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    return line
+    except OSError as exc:
+        raise ConfigError(f"satellite {sat.name}: cannot read api_key_file {path}: {exc}") from None
+    raise ConfigError(f"satellite {sat.name}: api_key_file {path} holds no key")
 
 
 class SimulatedGpu:
@@ -146,7 +163,7 @@ class Daemon:
 
         if sat.kind is SatelliteKind.ADAPTER:
             driver = LlamaRouterDriver(
-                LlamaRouterClient(sat.url or ""),
+                LlamaRouterClient(sat.url or "", api_key=_read_api_key(sat)),
                 {m.name: m.router_model or m.name for m in sat.models},
                 gpu=self.gpu,
                 devices={m.name: m.device for m in sat.models},

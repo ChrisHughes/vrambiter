@@ -35,7 +35,8 @@ with tts.lease():          # waits for room, loads if needed, marks the model bu
 - **Standalone mode.** Without an arbiter the same code loads on first use and keeps the model
   resident, just like a plain server.
 - **Black boxes too.** Processes that don't use the library can be started, stopped and measured;
-  `llama-server` in router mode is supported directly.
+  `llama-server` in router mode is supported directly, including models it autoloads for clients
+  that know nothing of vrambiter.
 
 Status: alpha. Linux with NVIDIA GPUs is the target; the client and the test suite also run on
 macOS. How the arbiter decides is in [docs/DESIGN.md](docs/DESIGN.md); adapting an existing

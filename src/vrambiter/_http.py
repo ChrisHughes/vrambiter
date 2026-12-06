@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import urllib.error
 import urllib.request
+from collections.abc import Mapping
 from typing import Any
 
 __all__ = ["HttpError", "request_json", "probe"]
@@ -22,11 +23,20 @@ class HttpError(RuntimeError):
         self.body = body
 
 
-def request_json(method: str, url: str, payload: Any = None, *, timeout: float = 10.0) -> Any:
+def request_json(
+    method: str,
+    url: str,
+    payload: Any = None,
+    *,
+    timeout: float = 10.0,
+    headers: Mapping[str, str] | None = None,
+) -> Any:
     """Send ``payload`` as JSON (if given) and return the decoded JSON response."""
     data = None if payload is None else json.dumps(payload).encode()
     req = urllib.request.Request(url, data=data, method=method)
     req.add_header("Accept", "application/json")
+    for key, value in (headers or {}).items():
+        req.add_header(key, value)
     if data is not None:
         req.add_header("Content-Type", "application/json")
     try:
