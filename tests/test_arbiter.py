@@ -791,6 +791,10 @@ class FakeDriver:
         self.fail_unload = False
         self.gate = None
         self.stops = 0
+        self.held = {}
+
+    def instance_bytes(self, model):
+        return self.held.get(model)
 
     async def load(self, model):
         from vrambiter.arbiter import LoadResult
@@ -960,3 +964,63 @@ async def test_force_stop_that_changes_nothing_falls_back_to_unresponsive(arb, g
         await asyncio.sleep(0.01)
     m = arb.registry.models["a/m"]
     assert stops == [1] and m.phase.value == "resident" and m.unresponsive
+
+
+# --------------------------------------------------------------------------- the server's own loads
+
+
+async def test_router_autoload_makes_room_for_what_the_load_still_needs(arb, gpu):
+    fur = Sat(arb, gpu, "fur", 100)
+    await resident(arb, fur, "sdxl", 10)
+    driver = drive(arb, gpu, {"qwen": 20})
+    # llama-server autoloaded qwen for a request: 8 GiB of its weights are already on the card.
+    gpu.allocate(300, 8 * GiB)
+    driver.held["qwen"] = 8 * GiB
+    driver.sizes["qwen"] = 12 * GiB  # what the rest of the load allocates
+    arb.external_model_state("llama", "qwen", "loading")
+    await arb.quiesce()
+    # 24 - 10 - 8 = 6 GiB free; the load needs 20 - 8 = 12 more: sdxl, idle, has to go.
+    (ev,) = fur.evicts()
+    assert ev.model == "sdxl"
+    fur.evicted(ev)
+    await arb.quiesce()
+    qwen = arb.registry.models["llama/qwen"]
+    assert driver.calls == [("load", "qwen")]
+    assert qwen.phase.value == "resident" and not qwen.leases
+    assert not arb.queue
+
+
+async def test_router_autoload_that_failed_is_not_loaded_again_by_the_arbiter(arb, gpu):
+    fur = Sat(arb, gpu, "fur", 100)
+    await resident(arb, fur, "sdxl", 10)
+    work = fur.acquire("fur/sdxl")
+    await granted(arb, fur, work)  # busy: nothing can be evicted
+    driver = drive(arb, gpu, {"qwen": 20})
+    arb.external_model_state("llama", "qwen", "loading")
+    await arb.quiesce()
+    assert arb.queue  # waiting for sdxl
+    arb.external_model_state("llama", "qwen", "unloaded")  # out of memory: the load failed
+    await arb.quiesce()
+    assert not arb.queue and driver.calls == []
+    assert arb.registry.models["llama/qwen"].phase.value == "unloaded"
+
+
+async def test_a_model_serving_a_request_is_not_evicted_until_idle(arb, gpu, clock):
+    drive(arb, gpu, {"qwen": 20})
+    gpu.allocate(300, 20 * GiB)
+    arb.external_model_state("llama", "qwen", "loaded")  # loaded outside the arbiter
+    qwen = arb.registry.models["llama/qwen"]
+    arb.external_model_state("llama", "qwen", "busy")
+    await arb.quiesce()
+    assert qwen.state_label == "busy" and len(qwen.leases) == 1
+    ctl = Sat(arb, gpu, "cli", 1, role="control")
+    refused = ctl.request(p.EvictModel(model="llama/qwen"))
+    assert isinstance(refused, p.Error) and "busy" in refused.message
+    arb.external_model_state("llama", "qwen", "busy")  # still serving: one lease, not two
+    assert len(qwen.leases) == 1
+    clock.advance(5)
+    arb.external_model_state("llama", "qwen", "loaded")
+    await arb.quiesce()
+    assert not qwen.leases and qwen.last_used == clock.now()
+    assert isinstance(ctl.request(p.EvictModel(model="llama/qwen")), p.Ok)
+    assert qwen.phase.value == "evicting"

@@ -187,6 +187,22 @@ class _Queued:
 
 
 @dataclass
+class _ExternalClaim:
+    """A lease the arbiter holds for work a driven server started on its own.
+
+    ``adopt``: llama-server began loading a model for a request (autoload). The claim is an
+    ordinary queued acquire, so admission evicts idle models to make room for the load already
+    under way; it is released as soon as the model is resident.
+    ``activity``: the server reports the model is serving a request. The claim keeps it busy (never
+    evicted) until the server reports it idle, which is also when ``last_used`` is stamped.
+    """
+
+    kind: str
+    queued: _Queued | None = None
+    lease: str | None = None
+
+
+@dataclass
 class _Measurement:
     gpu: GpuSnapshot
     host_available: int | None
@@ -215,6 +231,8 @@ class Arbiter:
         #: Managed satellites' last resort after an eviction times out (SIGTERM, then SIGKILL).
         self._force_stop: dict[str, Callable[[], Awaitable[object]]] = {}
         self._polling: set[str] = set()
+        #: Leases held on behalf of work a driven server started itself, by model id.
+        self._claims: dict[str, _ExternalClaim] = {}
         self._evict_timers: dict[str, TimerHandle] = {}
         self._seq = itertools.count(1)
         self._wake = asyncio.Event()
@@ -329,12 +347,31 @@ class Arbiter:
         self.kick()
 
     def external_model_state(self, satellite: str, model_name: str, state: str) -> None:
-        """A driver noticed a model change state behind the arbiter's back: llama-server
-        autoloaded it for a request (``"loaded"``), unloaded it on its own idle timer
-        (``"unloaded"``), or lost the instance while still listing it (``"dead"``)."""
+        """A driver noticed a model change state behind the arbiter's back.
+
+        ``"loading"``: llama-server began loading it for a request (autoload). The arbiter makes
+        room for it at once, evicting idle models as for any load. The load may already have
+        failed for want of memory by then; the next request finds the room and succeeds.
+        ``"busy"`` / ``"loaded"``: resident, serving a request / idle. A busy model is held by
+        a lease, so it is not evicted mid-request.
+        ``"unloaded"``: it went away on its own (idle timer, failed load). ``"dead"``: its instance
+        is gone while the server still lists it.
+        """
         model = self.registry.models.get(f"{satellite}/{model_name}")
         if model is None or model.phase is Phase.LOADING:
             return
+        if state == "loading":
+            if model.phase is Phase.UNLOADED:
+                held = getattr(self._drivers.get(satellite), "instance_bytes", None)
+                model.external_held = (held(model_name) if held else None) or 0
+                self._claim(model, "adopt")
+                self.kick()
+            return
+        if state != "busy":
+            claim = self._claims.get(model.id)
+            if claim is not None and (claim.kind == "activity" or state != "loaded"):
+                self._drop_claim(model.id)  # idle again, or its own load went nowhere
+            model.external_held = 0
         now = self.clock.now()
         if state == "dead":
             if model.phase in (Phase.RESIDENT, Phase.EVICTING):
@@ -345,12 +382,15 @@ class Arbiter:
             return
         if model.phase is Phase.EVICTING:
             return
-        loaded = state == "loaded"
+        loaded = state in ("loaded", "busy")
         if loaded and model.phase is Phase.UNLOADED:
             log.warning("%s was loaded outside the arbiter; tracking it as resident", model.id)
             model.phase = Phase.RESIDENT
+            model.external_held = 0
             model.last_used = now
             self.kick()
+        if state == "busy" and model.phase is Phase.RESIDENT:
+            self._claim(model, "activity")
         elif not loaded and model.phase is Phase.RESIDENT and not model.leases:
             log.info("%s was unloaded outside the arbiter", model.id)
             self._model_gone(model, now, reason="unloaded externally")
@@ -771,6 +811,59 @@ class Arbiter:
         self._bump()
         self.kick()
 
+    def _claim(self, model: ModelRecord, kind: str) -> None:
+        """Hold a lease on ``model`` for work its server started itself (see ``_ExternalClaim``)."""
+        if model.id in self._claims:
+            return
+        claim = _ExternalClaim(kind)
+        self._claims[model.id] = claim
+
+        def done(lease: str | None, error: VrambiterError | None) -> None:
+            claim.queued = None
+            if self._claims.get(model.id) is not claim:
+                if lease is not None:  # dropped while the grant was on its way
+                    self.release_internal(lease)
+                return
+            if error is not None:
+                log.info(
+                    "%s: could not make room for %s's own load: %s",
+                    model.id,
+                    model.satellite,
+                    error,
+                )
+                del self._claims[model.id]
+                return
+            claim.lease = lease
+            if kind == "adopt":  # resident now: idle until the server says it is serving
+                self._drop_claim(model.id)
+
+        what = "its own load" if kind == "adopt" else "serving a request"
+        if kind == "adopt":
+            log.info("%s: %s started loading it on its own; making room", model.id, model.satellite)
+        queued = self._enqueue(
+            conn=None,
+            request_id=None,
+            requester=f"{model.satellite} ({what})",
+            model=model,
+            wait=True,
+            timeout_s=None,
+            on_done=done,
+        )
+        if not queued.done:
+            claim.queued = queued
+
+    def _drop_claim(self, model_id: str) -> None:
+        claim = self._claims.pop(model_id, None)
+        if claim is None:
+            return
+        if claim.queued is not None and not claim.queued.done:
+            # Still waiting: withdraw it, or a grant would later load a model nobody asked for.
+            self._dequeue(claim.queued)
+            claim.queued.done = True
+            claim.queued = None
+        if claim.lease is not None:
+            self.release_internal(claim.lease)
+
     # ------------------------------------------------------------------------------ grants
 
     def _grant(self, q: _Queued, model: ModelRecord, action: str) -> None:
@@ -781,6 +874,7 @@ class Arbiter:
         if action == "load":
             model.phase = Phase.LOADING
             model.load_started_at = now
+            model.external_held = 0
             if model.owner_kind is not OwnerKind.COOPERATIVE:
                 # The arbiter loads it; the consumer hears "ready" once it is resident.
                 lease.action = "drive"

@@ -177,9 +177,11 @@ async def test_router_not_managed_by_us(gpu):
             poll_interval_s=0.05,
         )
         await wait_for(driver.client.health, timeout=10)
-        assert driver.root_pids() == frozenset()
+        assert driver.root_pids() == frozenset()  # not looked for yet
         result = await driver.load("qwen")
-        assert result.vram_bytes == 4 * GiB  # no router pid: free-memory delta
+        # Found by its listening port: the model's instance is measured exactly, by pid.
+        assert driver.root_pids() == {proc.pid}
+        assert result.vram_bytes == 4 * GiB and len(result.pids) == 1
         await driver.force_stop()  # nothing to stop: not ours
         assert proc.running
     finally:
@@ -191,3 +193,123 @@ async def test_unknown_router_model(router):
     driver.models["ghost"] = "ghost"
     with pytest.raises(RuntimeError, match="no model 'ghost'"):
         await driver.load("ghost")
+
+
+# --------------------------------------------------------------------------- autoload and API key
+
+
+@pytest.fixture
+async def keyed_router(gpu):
+    """A router with an API key and slow loads, so a load in progress can be watched."""
+    port = free_port()
+    proc = router_process(
+        gpu,
+        port,
+        api_key="sekrit",
+        load_delay=1.0,
+        fail=["broken"],
+        models={"qwen": 4 * GiB, "broken": GiB},
+    )
+    url = f"http://127.0.0.1:{port}"
+    client = LlamaRouterClient(url, timeout=5, api_key="sekrit")
+    driver = LlamaRouterDriver(
+        client,
+        {"qwen": "qwen", "broken": "broken"},
+        gpu=gpu,
+        process=proc,
+        load_timeout_s=20,
+        start_timeout_s=20,
+        poll_interval_s=0.05,
+    )
+    await driver._ensure_running()
+    yield client, driver, url
+    await proc.stop()
+
+
+def chat(url: str, model: str, key: str = "sekrit") -> None:
+    """A client request that names an unloaded model: the router autoloads it."""
+    import contextlib
+
+    from vrambiter._http import request_json
+
+    with contextlib.suppress(HttpError):  # a failed autoload answers 500
+        request_json(
+            "POST",
+            f"{url}/v1/chat/completions",
+            {"model": model},
+            timeout=20,
+            headers={"Authorization": f"Bearer {key}"},
+        )
+
+
+async def test_api_key_is_sent_and_required(keyed_router):
+    client, _, url = keyed_router
+    assert set(client.models()) == {"qwen", "broken"}
+    with pytest.raises(HttpError) as info:
+        LlamaRouterClient(url, timeout=5).models()
+    assert info.value.status == 401
+
+
+async def test_router_autoload_is_reported_and_adopted(keyed_router, gpu):
+    import asyncio
+
+    client, driver, url = keyed_router
+    request = asyncio.create_task(asyncio.to_thread(chat, url, "qwen"))
+    await wait_for(lambda: client.models()["qwen"].status == "loading")
+    states = await driver.poll()
+    assert states["qwen"] == "loading"
+    assert driver.instance_bytes("qwen") == 0  # its child has not allocated yet
+
+    def no_second_load(model):
+        raise AssertionError(f"adopting a load must not start another ({model})")
+
+    client.load = no_second_load
+    result = await driver.load("qwen")  # what the arbiter does once it has made room
+    assert result.vram_bytes == 4 * GiB and len(result.pids) == 1
+    await request
+    assert (await driver.poll())["qwen"] == "loaded"
+
+
+async def test_a_failed_autoload_is_not_retried_by_the_adapter(keyed_router):
+    import asyncio
+
+    client, driver, url = keyed_router
+    request = asyncio.create_task(asyncio.to_thread(chat, url, "broken"))
+    await wait_for(lambda: client.models()["broken"].status == "loading")
+    assert (await driver.poll())["broken"] == "loading"
+    await request  # the load failed (no room, say) before the arbiter admitted it
+    with pytest.raises(RuntimeError, match="own load of broken did not complete"):
+        await driver.load("broken")
+    assert client.models()["broken"].status == "unloaded"
+
+
+async def test_poll_reports_a_model_serving_a_request_as_busy(keyed_router):
+    from vrambiter._http import request_json
+
+    client, driver, url = keyed_router
+    await driver.load("qwen")
+    assert (await driver.poll())["qwen"] == "loaded"
+    auth = {"Authorization": "Bearer sekrit"}
+    request_json("POST", f"{url}/test/busy", {"model": "qwen", "busy": True}, headers=auth)
+    assert (await driver.poll())["qwen"] == "busy"
+    request_json("POST", f"{url}/test/busy", {"model": "qwen", "busy": False}, headers=auth)
+    assert (await driver.poll())["qwen"] == "loaded"
+
+
+async def test_poll_during_our_own_unload_does_not_report_a_dead_instance(router):
+    proc, client, driver = router
+    first = await driver.load("gemma-4")
+    real_unload = client.unload
+    polled: list[dict[str, str] | None] = []
+
+    def unload_then_poll(model: str) -> None:
+        # The child is on its way out while the router still lists it loaded: the window a
+        # poll used to misread as a crash.
+        (child,) = first.pids
+        os.kill(child, signal.SIGKILL)
+        polled.append(driver._poll_blocking())
+        real_unload(model)
+
+    client.unload = unload_then_poll
+    await driver.unload("gemma-4")
+    assert polled and "gemma-4" not in (polled[0] or {})

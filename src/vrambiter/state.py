@@ -89,6 +89,9 @@ class ModelRecord:
     #: Not a victim before this time (it just refused an eviction because a lease was arriving).
     protected_until: float = 0.0
     load_started_at: float | None = None
+    #: What a load its server started on its own (llama-server autoload) already holds: that part
+    #: of ``vram_peak`` is in use, not still to be found, so admission asks only for the rest.
+    external_held: int = 0
     mismatch_logged: bool = False
     #: Bumped on every phase change, so results computed before a transition (a driver's poll
     #: of the server's own state, say) can be recognised as stale and dropped.
@@ -299,7 +302,7 @@ def request_for(model: ModelRecord, *, seq: int = 0) -> Request | None:
         return Request(
             model_id=model.id,
             device=model.device,
-            need=model.vram_peak,
+            need=max(0, model.vram_peak - model.external_held),
             priority=model.priority,
             is_load=True,
             host_peak=model.host_peak,

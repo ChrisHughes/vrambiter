@@ -110,6 +110,9 @@ class SatelliteConfig:
     command: list[str] | None = None
     adapter: str | None = None
     url: str | None = None
+    #: llama-router: a file holding the router's API key (the first line that is not a comment),
+    #: the same file ``llama-server --api-key-file`` reads.
+    api_key_file: str | None = None
     autostart: bool = True
     cwd: str | None = None
     env: dict[str, str] = field(default_factory=dict)
@@ -397,6 +400,7 @@ def _parse_satellite(t: _Table) -> SatelliteConfig:
         command=command,
         adapter=t.get_str("adapter"),
         url=t.get_str("url"),
+        api_key_file=t.get_str("api_key_file"),
         autostart=t.get_bool("autostart", True),
         cwd=t.get_str("cwd"),
         env=t.get_str_map("env"),
@@ -451,6 +455,8 @@ def _parse_satellite(t: _Table) -> SatelliteConfig:
             raise ConfigError(f"{t.where}.url: required for adapter {sat.adapter!r}")
         if not sat.models:
             raise ConfigError(f"{t.where}: an adapter satellite needs [[satellite.model]] entries")
+    elif sat.api_key_file is not None:
+        raise ConfigError(f"{t.where}.api_key_file: only meaningful with an adapter")
     elif sat.models:
         if not sat.command:
             raise ConfigError(f"{t.where}.command: a black-box satellite needs a command")

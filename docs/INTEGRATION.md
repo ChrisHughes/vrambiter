@@ -190,9 +190,8 @@ Two flags matter:
 
 - `--models-max 0`: no router-side LRU. Otherwise the router evicts its own models at 4 loaded,
   behind the arbiter's back.
-- `--no-models-autoload`: a request for a model that is not loaded fails instead of loading it.
-  Without it, any chat request can start a load the arbiter did not admit. (The adapter polls
-  `GET /models` and tracks such loads anyway, but only after the fact.)
+- `--no-models-autoload`, or not: see "Leases or autoload" below. It decides whether clients must
+  take a lease before calling a model.
 
 Do not use `load-on-startup` in the preset; use `vrambiter warm llama/MODEL` or a consumer lease.
 `--sleep-idle-seconds` is compatible: a sleeping model is tracked as unloaded.
@@ -231,9 +230,53 @@ Only declared models are managed; others the router lists (cache entries, duplic
 (their memory still counts against free memory). `vram_peak` for a GGUF model is roughly the file
 size plus the KV cache at the configured context (`c`), plus compute buffers: load it once, read
 `vrambiter status`, and round up. For scale, measured child usage on a real box: Gemma 4 26B Q8
-31.7 GB, Qwen3.6-35B Q8 38.9 GB; loads took 21-33 s, unloads returned the memory in 1-2 s. Let the arbiter run the router (`command`): that is what lets it attribute each model's child
-process, so measurements are exact. With `url` only, the arbiter cannot know the router's pid and
-falls back to the drop in free memory across each load.
+31.7 GB, Qwen3.6-35B Q8 38.9 GB; loads took 21-33 s, unloads returned the memory in 1-2 s. Each model's child process is measured exactly when the arbiter knows the router's pid: it runs
+the router (`command`), or, with `url` only (the router is its own systemd unit, say), it finds the
+process listening on the URL's port, when the URL is on this host and the process is the same
+user's. Failing both, it falls back to the drop in free memory across each load, and a load the
+router starts on its own (autoload) is admitted as if none of it were on the card yet.
+
+### Leases or autoload
+
+**With `--no-models-autoload`** (exact): a request for a model that is not loaded fails, so every
+load goes through the arbiter. Apps take a consumer lease around each request (next section).
+
+**Without it** (for clients that cannot take leases: llama-server's own web UI, an IDE or chat
+client on another machine): the router loads a model the moment a request names it. The adapter
+polls the router every second and the arbiter follows along:
+
+- A load it did not start (`GET /models` says `loading`) is *adopted*: the arbiter makes room for
+  it at once, evicting idle models as for any load, and asks only for what the new instance does
+  not already hold. The router allocates its weights within the first second, so when the card was
+  full that first load can fail with an out-of-memory error. The room is made anyway: **retry the
+  request** and it loads. The arbiter never starts a second load on its own.
+- A loaded model whose instance is processing a request (`GET /slots`, any slot
+  `is_processing`) is held as busy, so it is not evicted mid-reply, and its last use is stamped when
+  it goes idle. A request that lands in the second between two polls, on a model the arbiter has
+  just chosen to evict, can still be cut off: that is the price of not taking leases.
+
+Measured on an RTX PRO 6000 (96 GB) with a 35B Q8 model at 1M context: `loading` is visible
+within 10 ms of the request, the weights (35 GiB) are allocated after 0.5 s, the KV cache
+(+40 GiB) after 19 s; an unload returns the memory in 1.1 s.
+
+A router started with `--api-key` / `--api-key-file` refuses `/models` without the key: give the
+satellite `api_key_file`, the same file (`llama-server --api-key-file` format: the first line that
+is not blank or a `#` comment is used).
+
+```toml
+[[satellite]]
+name = "qwen4"
+adapter = "llama-router"
+url = "http://127.0.0.1:8000"
+api_key_file = "~/.config/qwen4/api-key"
+command = ["/opt/llama.cpp/build/bin/llama-server", "--models-preset", "/etc/llama/qwen4.ini",
+           "--models-max", "0", "--api-key-file", "/home/me/.config/qwen4/api-key",
+           "--host", "0.0.0.0", "--port", "8000"]
+
+  [[satellite.model]]
+  name = "qwen4"
+  vram_peak = "76GiB"
+```
 
 ### Use it from an app
 
